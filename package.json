@@ -1,0 +1,12 @@
+{
+  "name": "pasut-intake-upta",
+  "version": "1.0.0",
+  "description": "Monitoring Pasang Surut & Early Warning Surut - Kanal Intake PLTU Tanjung Awar-Awar",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
