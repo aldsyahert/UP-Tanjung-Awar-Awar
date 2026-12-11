@@ -71,7 +71,6 @@ function readDiskCache() {
     }
 
     const lastPointTs = parsed.data.points[parsed.data.points.length - 1]?.timestamp || 0;
-    // Masih berguna jika ada data ke depan atau masih dalam rentang 6 jam terakhir
     if (lastPointTs < Date.now() - 6 * 3600 * 1000) {
       return null;
     }
@@ -100,7 +99,92 @@ function formatShortWIB(ts) {
   }) + ' WIB';
 }
 
-async function fetchBMKGTideData(forceRefresh = false) {
+// Model harmonik pesisir utara Tuban (mencakup siklus harian, semi-harian, & purnama/perbani 14.77 hari)
+function computeTubanHarmonicHeight(timestampMs) {
+  const hours = timestampMs / 3600000;
+  const days = hours / 24;
+  const z0 = 1.25;
+  // Modulasi spring-neap (pasang purnama vs perbani ~14.77 hari)
+  const springNeap = 1 + 0.18 * Math.cos((2 * Math.PI * days) / 14.77 - 0.4);
+  const diurnal = 0.56 * springNeap * Math.sin((2 * Math.PI * hours) / 24.84 - 1.1);
+  const semidiurnal = 0.22 * springNeap * Math.sin((2 * Math.PI * hours) / 12.42 + 0.6);
+  return Number((z0 + diurnal + semidiurnal).toFixed(2));
+}
+
+function generateTubanHarmonicRange(startMs, endMs, stepHours = 1) {
+  const points = [];
+  const stepMs = stepHours * 3600 * 1000;
+  for (let t = startMs; t <= endMs; t += stepMs) {
+    points.push({
+      timestamp: t,
+      height: computeTubanHarmonicHeight(t),
+      isProjected: true
+    });
+  }
+  return points;
+}
+
+// Gabungkan titik BMKG asli (biasanya 2-3 hari ke depan) dengan proyeksi harmonik sampai durasi yang diminta
+function buildDurationSeries(baseData, rangeKey) {
+  const now = Date.now();
+  const config = {
+    '1d': { pastHours: 3, futureHours: 24, stepHours: 1, label: '24 Jam (1 Hari)' },
+    '7d': { pastHours: 6, futureHours: 7 * 24, stepHours: 1, label: '7 Hari (1 Minggu)' },
+    '30d': { pastHours: 12, futureHours: 30 * 24, stepHours: 3, label: '30 Hari (1 Bulan)' }
+  }[rangeKey] || { pastHours: 3, futureHours: 24, stepHours: 1, label: '24 Jam (1 Hari)' };
+
+  const startMs = Math.floor((now - config.pastHours * 3600 * 1000) / (3600 * 1000)) * (3600 * 1000);
+  const endMs = now + config.futureHours * 3600 * 1000;
+
+  const rawPoints = (baseData.points || [])
+    .filter(p => p.timestamp >= startMs && p.timestamp <= endMs)
+    .map(p => ({ ...p, isProjected: Boolean(baseData.isFallback) }));
+
+  if (rawPoints.length === 0) {
+    return {
+      ...baseData,
+      range: rangeKey,
+      rangeLabel: config.label,
+      hasHarmonicExtension: true,
+      points: generateTubanHarmonicRange(startMs, endMs, config.stepHours)
+    };
+  }
+
+  const lastKnownTs = rawPoints[rawPoints.length - 1].timestamp;
+  const combined = [...rawPoints];
+  let hasHarmonicExtension = Boolean(baseData.isFallback);
+
+  // Jika target akhir melebihi batas data BMKG (misalnya 1 minggu / 1 bulan), lanjutkan dengan proyeksi harmonik Tuban
+  if (lastKnownTs < endMs - 3600 * 1000) {
+    hasHarmonicExtension = true;
+    const stepMs = config.stepHours * 3600 * 1000;
+    const lastKnownHeight = rawPoints[rawPoints.length - 1].height;
+    const harmonicAtBoundary = computeTubanHarmonicHeight(lastKnownTs);
+    // Blending halus agar transisi dari titik terakhir BMKG ke kurva harmonik tidak patah
+    const offset = lastKnownHeight - harmonicAtBoundary;
+
+    for (let t = lastKnownTs + stepMs; t <= endMs; t += stepMs) {
+      const hoursBeyond = (t - lastKnownTs) / 3600000;
+      const decayWeight = Math.exp(-hoursBeyond / 12);
+      const h = computeTubanHarmonicHeight(t) + offset * decayWeight;
+      combined.push({
+        timestamp: t,
+        height: Number(h.toFixed(2)),
+        isProjected: true
+      });
+    }
+  }
+
+  return {
+    ...baseData,
+    range: rangeKey,
+    rangeLabel: config.label,
+    hasHarmonicExtension,
+    points: combined
+  };
+}
+
+async function fetchBaseBMKGData(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && memoryCache && (now - lastMemoryFetchTime) < MEMORY_CACHE_TTL_MS) {
     return memoryCache;
@@ -179,7 +263,6 @@ async function fetchBMKGTideData(forceRefresh = false) {
 
   lastDebugReport = debugReport;
 
-  // 1. Cek cache BMKG terakhir di disk lokal bila live fetch gagal
   const diskFallback = readDiskCache();
   if (diskFallback) {
     memoryCache = diskFallback;
@@ -187,21 +270,22 @@ async function fetchBMKGTideData(forceRefresh = false) {
     return memoryCache;
   }
 
-  // 2. Fallback model harmonik pesisir utara Tuban bila live & cache tidak tersedia
-  const fallbackPoints = generateTubanHarmonicFallback();
+  const start = Date.now() - 12 * 3600 * 1000;
+  const end = Date.now() + 31 * 24 * 3600 * 1000;
   memoryCache = {
-    source: 'Model Harmonik Cadangan (Referensi Pelabuhan Bulu Tuban)',
+    source: 'Model Harmonik Pesisir Tuban (Referensi Pelabuhan Bulu)',
     sourceUrl: null,
     isFallback: true,
     isCachedDisk: false,
     updatedAt: new Date().toISOString(),
-    points: fallbackPoints,
+    points: generateTubanHarmonicRange(start, end, 1),
     weatherMeta: {
       windSpeed: '8 - 14 knot',
       waveHeight: '0.5 - 1.0 m',
-      condition: 'Mode Cadangan'
+      condition: 'Mode Harmonik'
     }
   };
+  saveDiskCache(memoryCache);
   lastMemoryFetchTime = now;
   return memoryCache;
 }
@@ -222,18 +306,12 @@ function extractPointsFromJSON(root) {
 
   function walk(node, inheritedDate = '') {
     if (!node) return;
-
     if (Array.isArray(node)) {
-      for (const item of node) {
-        walk(item, inheritedDate);
-      }
+      for (const item of node) walk(item, inheritedDate);
       return;
     }
-
     if (typeof node === 'object') {
-      const currentDate =
-        node.tanggal || node.tgl || node.date || inheritedDate || '';
-
+      const currentDate = node.tanggal || node.tgl || node.date || inheritedDate || '';
       let rawTime = null;
       for (const k of timeKeys) {
         if (node[k] !== undefined && node[k] !== null && String(node[k]).trim() !== '') {
@@ -251,7 +329,7 @@ function extractPointsFromJSON(root) {
 
       let rawTide = null;
       for (const k of tideKeys) {
-        if (node[k] !== undefined && node[k] !== null && node[k] !== '') {
+        if (node[k] !== undefined && node[k] !== null && String(node[k]).trim() !== '') {
           const val = parseFloat(String(node[k]).replace(',', '.').replace(/[^0-9.-]/g, ''));
           if (!isNaN(val) && Math.abs(val) <= 10) {
             rawTide = val;
@@ -264,17 +342,12 @@ function extractPointsFromJSON(root) {
         const ts = parseFlexibleDate(rawTime);
         if (!isNaN(ts) && !seenTimestamps.has(ts)) {
           seenTimestamps.add(ts);
-          points.push({
-            timestamp: ts,
-            height: Number(rawTide.toFixed(2))
-          });
+          points.push({ timestamp: ts, height: Number(rawTide.toFixed(2)) });
         }
       }
 
       for (const val of Object.values(node)) {
-        if (typeof val === 'object' && val !== null) {
-          walk(val, currentDate);
-        }
+        if (typeof val === 'object' && val !== null) walk(val, currentDate);
       }
     }
   }
@@ -326,34 +399,20 @@ function parseFlexibleDate(str) {
   return Date.parse(hasTz ? normalized : `${normalized}Z`);
 }
 
-function generateTubanHarmonicFallback() {
-  const points = [];
-  const start = Date.now() - 6 * 3600 * 1000;
-  const end = Date.now() + 42 * 3600 * 1000;
-
-  for (let t = start; t <= end; t += 3600 * 1000) {
-    const hours = t / 3600000;
-    const z0 = 1.25;
-    const diurnal = 0.58 * Math.sin((2 * Math.PI * hours) / 24.8 - 1.1);
-    const semidiurnal = 0.22 * Math.sin((2 * Math.PI * hours) / 12.42 + 0.6);
-    const height = Number((z0 + diurnal + semidiurnal).toFixed(2));
-    points.push({ timestamp: t, height });
-  }
-  return points;
-}
-
 app.get('/api/tide', async (req, res) => {
   try {
     const force = req.query.force === '1';
-    const data = await fetchBMKGTideData(force);
-    res.json({ ok: true, ...data });
+    const range = ['1d', '7d', '30d'].includes(req.query.range) ? req.query.range : '1d';
+    const baseData = await fetchBaseBMKGData(force);
+    const seriesData = buildDurationSeries(baseData, range);
+    res.json({ ok: true, ...seriesData });
   } catch (error) {
     res.status(500).json({ ok: false, message: error.message });
   }
 });
 
 app.get('/api/debug-bmkg', async (req, res) => {
-  await fetchBMKGTideData(true);
+  await fetchBaseBMKGData(true);
   res.json({
     activeSource: memoryCache?.source,
     isFallback: memoryCache?.isFallback,
@@ -363,11 +422,6 @@ app.get('/api/debug-bmkg', async (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`==========================================================`);
-  console.log(`🌊 Monitoring Pasut Intake PLTU Tanjung Awar-Awar aktif!`);
-  console.log(`🌐 Dashboard : http://localhost:${PORT}`);
-  console.log(`🔎 Cek BMKG  : http://localhost:${PORT}/api/debug-bmkg`);
-  console.log(`💾 Cache Dir : ${CACHE_DIR}`);
-  console.log(`==========================================================`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`🌊 Monitoring Pasut Intake PLTU Tanjung Awar-Awar aktif di http://localhost:${PORT}`);
 });
